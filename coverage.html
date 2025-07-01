@@ -107,14 +107,28 @@ type instancePool struct {
         limit    chan struct{}
         pool     *sync.Pool
         runtime  wazero.Runtime
-        wrappers *sync.Pool
 }
 
 // Module instances can't be garbage collected directly. This wrapper type has no external references so it can be
-// garbage collected.
+// garbage collected. The wrapper also caches exported function references automatically to reduce call latency.
 type wrapper struct {
-        mod     api.Module
+        api.Module
+
+        cache   map[string]api.Function
         cleanup runtime.Cleanup
+}
+
+func newWrapper() *wrapper <span class="cov8" title="1">{
+        return &amp;wrapper{cache: make(map[string]api.Function)}
+}</span>
+
+func (w *wrapper) ExportedFunction(name string) (fn api.Function) <span class="cov8" title="1">{
+        fn, ok := w.cache[name]
+        if !ok </span><span class="cov8" title="1">{
+                fn = w.Module.ExportedFunction(name)
+                w.cache[name] = fn
+        }</span>
+        <span class="cov8" title="1">return</span>
 }
 
 // New returns a new module instance pool.
@@ -123,7 +137,8 @@ func New(ctx context.Context, r wazero.Runtime, src []byte, cfg wazero.ModuleCon
         if err != nil </span><span class="cov8" title="1">{
                 return
         }</span>
-        <span class="cov8" title="1">mod, err := r.InstantiateModule(ctx, compiled, cfg.WithName(""))
+        <span class="cov8" title="1">w := newWrapper()
+        w.Module, err = r.InstantiateModule(ctx, compiled, cfg.WithName(""))
         if err != nil </span><span class="cov8" title="1">{
                 return
         }</span>
@@ -135,19 +150,17 @@ func New(ctx context.Context, r wazero.Runtime, src []byte, cfg wazero.ModuleCon
                 opt(m)
         }</span>
         <span class="cov8" title="1">m.ctx = ctx
-        m.wrappers = &amp;sync.Pool{New: func() any </span><span class="cov8" title="1">{ return new(wrapper) }</span>}
-        <span class="cov8" title="1">m.pool = &amp;sync.Pool{
+        m.pool = &amp;sync.Pool{
                 New: func() any </span><span class="cov8" title="1">{
-                        mod, _ := r.InstantiateModule(ctx, compiled, cfg.WithName(""))
-                        w := m.wrappers.Get().(*wrapper)
-                        w.mod = mod
+                        w := newWrapper()
+                        w.Module, _ = r.InstantiateModule(ctx, compiled, cfg.WithName(""))
                         return w
                 }</span>,
         }
         <span class="cov8" title="1">if m.limit != nil </span><span class="cov8" title="1">{
                 m.limit &lt;- struct{}{}
         }</span>
-        <span class="cov8" title="1">m.Put(mod)
+        <span class="cov8" title="1">m.Put(w)
         return</span>
 }
 
@@ -160,15 +173,13 @@ func (m *instancePool) Get() api.Module <span class="cov8" title="1">{
         }</span>
         <span class="cov8" title="1">w := m.pool.Get().(*wrapper)
         w.cleanup.Stop()
-        defer m.wrappers.Put(w)
-        return w.mod</span>
+        return w</span>
 }
 
 // Put puts a module instance back into the pool.
 func (m *instancePool) Put(mod api.Module) <span class="cov8" title="1">{
-        var w = m.wrappers.Get().(*wrapper)
-        w.mod = mod
-        w.cleanup = runtime.AddCleanup(w, func(mod api.Module) </span><span class="cov8" title="1">{ mod.Close(context.Background()) }</span>, mod)
+        w := mod.(*wrapper)
+        w.cleanup = runtime.AddCleanup(w, func(m api.Module) </span><span class="cov8" title="1">{ m.Close(context.Background()) }</span>, w.Module)
         <span class="cov8" title="1">m.pool.Put(w)
         if m.limit != nil </span><span class="cov8" title="1">{
                 &lt;-m.limit
