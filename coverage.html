@@ -73,6 +73,7 @@
 
 import (
         "context"
+        "runtime"
         "sync"
 
         "github.com/tetratelabs/wazero"
@@ -106,6 +107,14 @@ type instancePool struct {
         limit    chan struct{}
         pool     *sync.Pool
         runtime  wazero.Runtime
+        wrappers *sync.Pool
+}
+
+// Module instances can't be garbage collected directly. This wrapper type has no external references so it can be
+// garbage collected.
+type wrapper struct {
+        mod     api.Module
+        cleanup runtime.Cleanup
 }
 
 // New returns a new module instance pool.
@@ -125,19 +134,20 @@ func New(ctx context.Context, r wazero.Runtime, src []byte, cfg wazero.ModuleCon
         for _, opt := range opts </span><span class="cov8" title="1">{
                 opt(m)
         }</span>
-        <span class="cov8" title="1">if m.limit != nil </span><span class="cov8" title="1">{
-                for range cap(m.limit) </span><span class="cov8" title="1">{
-                        m.limit &lt;- struct{}{}
-                }</span>
-        }
         <span class="cov8" title="1">m.ctx = ctx
-        m.pool = &amp;sync.Pool{
+        m.wrappers = &amp;sync.Pool{New: func() any </span><span class="cov8" title="1">{ return new(wrapper) }</span>}
+        <span class="cov8" title="1">m.pool = &amp;sync.Pool{
                 New: func() any </span><span class="cov8" title="1">{
                         mod, _ := r.InstantiateModule(ctx, compiled, cfg.WithName(""))
-                        return mod
+                        w := m.wrappers.Get().(*wrapper)
+                        w.mod = mod
+                        return w
                 }</span>,
         }
-        <span class="cov8" title="1">m.pool.Put(mod)
+        <span class="cov8" title="1">if m.limit != nil </span><span class="cov8" title="1">{
+                m.limit &lt;- struct{}{}
+        }</span>
+        <span class="cov8" title="1">m.Put(mod)
         return</span>
 }
 
@@ -146,16 +156,22 @@ func New(ctx context.Context, r wazero.Runtime, src []byte, cfg wazero.ModuleCon
 // If limit is non-zero and the module is not [Put] back, a deadlock may occur.
 func (m *instancePool) Get() api.Module <span class="cov8" title="1">{
         if m.limit != nil </span><span class="cov8" title="1">{
-                &lt;-m.limit
+                m.limit &lt;- struct{}{}
         }</span>
-        <span class="cov8" title="1">return m.pool.Get().(api.Module)</span>
+        <span class="cov8" title="1">w := m.pool.Get().(*wrapper)
+        w.cleanup.Stop()
+        defer m.wrappers.Put(w)
+        return w.mod</span>
 }
 
 // Put puts a module instance back into the pool.
 func (m *instancePool) Put(mod api.Module) <span class="cov8" title="1">{
-        m.pool.Put(mod)
+        var w = m.wrappers.Get().(*wrapper)
+        w.mod = mod
+        w.cleanup = runtime.AddCleanup(w, func(mod api.Module) </span><span class="cov8" title="1">{ mod.Close(context.Background()) }</span>, mod)
+        <span class="cov8" title="1">m.pool.Put(w)
         if m.limit != nil </span><span class="cov8" title="1">{
-                m.limit &lt;- struct{}{}
+                &lt;-m.limit
         }</span>
 }
 
